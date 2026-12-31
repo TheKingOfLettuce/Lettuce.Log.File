@@ -94,4 +94,100 @@ public class FileDestinationTests {
         Assert.IsTrue(Path.Exists(RolledLog2Path));
         Assert.IsFalse(Path.Exists(RolledLog3Path));
     }
+
+    [TestMethod]
+    public void TestRollingDisabled_ShouldNotRollOnDispose() {
+        string message = new string('A', 1024);
+        using (FileDestination destination = new FileDestination(FileLogPath)) {
+            for (int i = 0; i < 1100; i++) {
+                destination.LogMessage(message, Core.LogEventLevel.VERBOSE);
+            }
+        }
+
+        Assert.IsFalse(Path.Exists(RolledLog1Path));
+        Assert.HasCount(1100, System.IO.File.ReadAllLines(FileLogPath));
+    }
+
+    [TestMethod]
+    public void TestRollingSize_ShouldNotOverflow() {
+        // 4194304 KB is 4 GB, one byte more than a uint can hold
+        using (FileDestination destination = new FileDestination(FileLogPath, 1, 4194304)) {
+            for (int i = 0; i < 10; i++) {
+                destination.LogMessage(HUNDRED_BYTE_STRING, Core.LogEventLevel.VERBOSE);
+            }
+        }
+
+        Assert.IsFalse(Path.Exists(RolledLog1Path));
+        Assert.HasCount(10, System.IO.File.ReadAllLines(FileLogPath));
+    }
+
+    [TestMethod]
+    [DataRow(0u, 1024u)]
+    [DataRow(3u, 200u)]
+    public void TestConcurrentLogging_ShouldKeepEveryMessage(uint rollingCount, uint rollingSizeKB) {
+        const int THREADS = 8;
+        const int MESSAGES = 500;
+        using (FileDestination destination = new FileDestination(FileLogPath, rollingCount, rollingSizeKB)) {
+            Parallel.For(0, THREADS, thread => {
+                for (int i = 0; i < MESSAGES; i++) {
+                    destination.LogMessage($"{thread}:{i}:{HUNDRED_BYTE_STRING}", Core.LogEventLevel.VERBOSE);
+                }
+            });
+        }
+
+        List<string> expected = new List<string>();
+        for (int thread = 0; thread < THREADS; thread++) {
+            for (int i = 0; i < MESSAGES; i++) {
+                expected.Add($"{thread}:{i}:{HUNDRED_BYTE_STRING}");
+            }
+        }
+        CollectionAssert.AreEquivalent(expected, ReadAllLogs());
+        Assert.AreEqual(rollingCount > 0, Path.Exists(RolledLog1Path));
+    }
+
+    // Windows refuses to move a file that is open without FileShare.Delete, so the roll fails there
+    // other platforms allow it, so the roll just succeeds
+    [TestMethod]
+    public void TestBlockedRoll_ShouldKeepLoggingAndRollLater() {
+        List<string> expected = new List<string>();
+        using (FileDestination destination = new FileDestination(FileLogPath, 3, 1)) {
+            void Log(int count) {
+                for (int i = 0; i < count; i++) {
+                    string message = $"{expected.Count}:{HUNDRED_BYTE_STRING}";
+                    destination.LogMessage(message, Core.LogEventLevel.VERBOSE);
+                    expected.Add(message);
+                }
+            }
+
+            Log(1);
+            using (new FileStream(FileLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                Log(11);
+            }
+            Log(5);
+            Assert.IsTrue(Path.Exists(RolledLog1Path));
+        }
+
+        CollectionAssert.AreEquivalent(expected, ReadAllLogs());
+    }
+
+    [TestMethod]
+    public void TestBlockedRoll_ShouldNotThrowOnDispose() {
+        FileDestination destination = new FileDestination(FileLogPath, 1, 1);
+        // a single message below the check threshold is logged last, so only dispose tries to roll
+        for (int i = 0; i < 9; i++) {
+            destination.LogMessage(HUNDRED_BYTE_STRING, Core.LogEventLevel.VERBOSE);
+        }
+        destination.LogMessage(new string('A', 200), Core.LogEventLevel.VERBOSE);
+
+        using (new FileStream(FileLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+            destination.Dispose();
+        }
+
+        Assert.HasCount(10, ReadAllLogs());
+        Assert.ThrowsExactly<ObjectDisposedException>(() => destination.LogMessage(HUNDRED_BYTE_STRING, Core.LogEventLevel.VERBOSE));
+    }
+
+    private static List<string> ReadAllLogs() {
+        return Directory.GetFiles(LogDir).SelectMany(file => System.IO.File.ReadAllLines(file)).ToList();
+    }
 }
