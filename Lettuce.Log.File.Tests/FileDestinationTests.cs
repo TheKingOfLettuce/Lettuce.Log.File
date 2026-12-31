@@ -187,6 +187,74 @@ public class FileDestinationTests {
         Assert.ThrowsExactly<ObjectDisposedException>(() => destination.LogMessage(HUNDRED_BYTE_STRING, Core.LogEventLevel.VERBOSE));
     }
 
+    // a directory in the way of the rolled file blocks the roll on every platform
+    [TestMethod]
+    public void TestBlockedRoll_ShouldReportErrorWhenLogging() {
+        Directory.CreateDirectory(RolledLog1Path);
+        List<Exception> errors = new List<Exception>();
+        using (FileDestination destination = new FileDestination(FileLogPath, 1, 1)) {
+            destination.RollError += (source, exception) => {
+                Assert.AreSame(destination, source);
+                errors.Add(exception);
+            };
+            for (int i = 0; i < 12; i++) {
+                destination.LogMessage(HUNDRED_BYTE_STRING, Core.LogEventLevel.VERBOSE);
+            }
+            Assert.HasCount(1, errors);
+
+            Directory.Delete(RolledLog1Path);
+            for (int i = 0; i < 3; i++) {
+                destination.LogMessage(HUNDRED_BYTE_STRING, Core.LogEventLevel.VERBOSE);
+            }
+        }
+
+        Assert.HasCount(1, errors);
+        Assert.IsTrue(System.IO.File.Exists(RolledLog1Path));
+        Assert.HasCount(15, ReadAllLogs());
+    }
+
+    [TestMethod]
+    public void TestBlockedRoll_ShouldReportErrorOnDispose() {
+        Directory.CreateDirectory(RolledLog1Path);
+        System.IO.File.WriteAllText(FileLogPath, new string('A', 2048));
+        int errors = 0;
+        FileDestination destination = new FileDestination(FileLogPath, 1, 1);
+        destination.RollError += (_, _) => errors++;
+
+        destination.Dispose();
+        destination.Dispose();
+
+        Assert.AreEqual(1, errors);
+    }
+
+    [TestMethod]
+    public void TestBlockedRoll_ShouldIgnoreThrowingErrorHandler() {
+        Directory.CreateDirectory(RolledLog1Path);
+        int errors = 0;
+        using (FileDestination destination = new FileDestination(FileLogPath, 1, 1)) {
+            destination.RollError += (_, _) => {
+                errors++;
+                throw new InvalidOperationException();
+            };
+            for (int i = 0; i < 12; i++) {
+                destination.LogMessage(HUNDRED_BYTE_STRING, Core.LogEventLevel.VERBOSE);
+            }
+        }
+
+        Assert.AreEqual(2, errors); // once when logging, once on dispose
+        Assert.HasCount(12, ReadAllLogs());
+    }
+
+    [TestMethod]
+    public void TestAddFileDestination_ShouldCloseFile_IfLoggerDisposed() {
+        Core.Logger logger = new Core.Logger("{Message}");
+        logger.Dispose();
+        Assert.ThrowsExactly<ObjectDisposedException>(() => logger.AddFileDestination(FileLogPath));
+
+        // throws if the file is still open
+        new FileDestination(FileLogPath).Dispose();
+    }
+
     private static List<string> ReadAllLogs() {
         return Directory.GetFiles(LogDir).SelectMany(file => System.IO.File.ReadAllLines(file)).ToList();
     }

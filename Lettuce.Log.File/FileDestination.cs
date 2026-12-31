@@ -22,6 +22,15 @@ namespace Lettuce.Log.File {
         private StreamWriter? _fileWriter;
         private ulong _estimatedSize;
         private bool _disposed;
+        // set by a failed roll, raised once the lock is released
+        private Exception? _rollError;
+
+        /// <summary>
+        /// Raised when the log file could not be rolled, such as another program having it open <br/>
+        /// The message being logged is already written, logging continues to the current file and the roll is tried again later <br/>
+        /// Runs on the thread that was logging or disposing, avoid logging back to this destination from here
+        /// </summary>
+        public event Action<FileDestination, Exception>? RollError;
 
         /// <summary>
         /// Constructs the file writer
@@ -54,6 +63,7 @@ namespace Lettuce.Log.File {
         /// <param name="message">the message to log</param>
         /// <param name="level">the logging level of the message</param>
         public void LogMessage(string message, LogEventLevel level) {
+            Exception? rollError;
             lock (_lock) {
                 if (_disposed)
                     throw new ObjectDisposedException("File destination has been disposed");
@@ -65,13 +75,17 @@ namespace Lettuce.Log.File {
                 if (_rollingCount > 0) {
                     CheckFileRolling(message);
                 }
+                rollError = TakeRollError();
             }
+
+            ReportRollError(rollError);
         }
 
         /// <summary>
         /// Disposes of the underlying file streams, ensuring writes are fully flushed
         /// </summary>
         public void Dispose() {
+            Exception? rollError;
             lock (_lock) {
                 if (_disposed) {
                     return;
@@ -88,6 +102,28 @@ namespace Lettuce.Log.File {
                 finally {
                     CloseFile();
                 }
+                rollError = TakeRollError();
+            }
+
+            ReportRollError(rollError);
+        }
+
+        private Exception? TakeRollError() {
+            Exception? error = _rollError;
+            _rollError = null;
+            return error;
+        }
+
+        private void ReportRollError(Exception? error) {
+            if (error == null) {
+                return;
+            }
+
+            try {
+                RollError?.Invoke(this, error);
+            }
+            catch {
+                // a broken error handler should not break logging
             }
         }
 
@@ -136,12 +172,16 @@ namespace Lettuce.Log.File {
             try {
                 RollFileRecurse(_filePath, GetRollingFileName(this, 1), 1);
             }
-            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) {
+                _rollError = e;
+            }
 
             try {
                 OpenFile();
             }
-            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) {
+                _rollError ??= e;
+            }
         }
 
         private void RollFileRecurse(string fileA, string fileB, int currentCount) {
@@ -183,7 +223,15 @@ namespace Lettuce.Log.File {
         /// <returns>the logger with the <see cref="FileDestination"/> added to it</returns>
         /// <seealso cref="FileDestination(string, uint, uint)"/>
         public static Logger AddFileDestination(this Logger logger, string absoluteFilePath, uint rollingCount = 0, uint rollingSizeKB = 1024) {
-            logger.AddDestination(new FileDestination(absoluteFilePath, rollingCount, rollingSizeKB));
+            FileDestination destination = new FileDestination(absoluteFilePath, rollingCount, rollingSizeKB);
+            try {
+                logger.AddDestination(destination);
+            }
+            catch {
+                // the logger did not take it (it may be disposed), so nothing else would close the file
+                destination.Dispose();
+                throw;
+            }
             return logger;
         }
     }
