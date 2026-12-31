@@ -1,0 +1,14 @@
+name: Build & Test
+
+on:
+  pull_request:
+    branches: [ "**" ]
+
+jobs:
+  build:
+    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Build-and-Test-dotnet.yml@v1.0.0
+    with:
+      dotnet-version: 10.0.x
+      configuration: Release
+      project-path: Lettuce.Log.File.Tests/Lettuce.Log.File.Tests.csproj
+      run-tests: true
