@@ -31,6 +31,13 @@ _**File size is estimated for performance reasons, actual file size may differ b
 Log.Logger.AddFileDestination("ABSOLUTE_LOG_PATH/MyLog.log", 3, 10240);
 ```
 
+If a log file cannot be rolled (another program may have it open), logging continues to the current file and the roll is tried again later. Subscribe to `RollError` to find out about it:
+```csharp
+FileDestination destination = new FileDestination("ABSOLUTE_LOG_PATH/MyLog.log", 3, 10240);
+destination.RollError += (source, exception) => Console.Error.WriteLine(exception);
+Log.Logger.AddDestination(destination);
+```
+
 File names are appended with their roll count. If you logged enough that all files rolled over with the above configuration, your directory will look like this:
 ```
 ABSOLUTE_LOG_PATH

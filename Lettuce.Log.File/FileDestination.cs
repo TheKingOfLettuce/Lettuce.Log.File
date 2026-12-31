@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using Lettuce.Log.Core;
 using System;
@@ -11,16 +10,27 @@ namespace Lettuce.Log.File {
     /// Flushing is NOT automatic, dispose of Logger before shutdown to ensure logs are written
     /// </summary>
     public sealed class FileDestination : ILogDestination, IDisposable {
+        private readonly object _lock = new object();
         private readonly string _filePath;
         private readonly string _dirPath;
-        private readonly uint _rollingSize;
+        private readonly ulong _rollingSize;
         private readonly uint _rollingCount;
-        private readonly uint _checkRollingSize;
+        private readonly ulong _checkRollingSize;
 
-        private FileStream _file;
-        private StreamWriter _fileWriter;
-        private uint _estimatedSize;
+        // null only when the file could not be reopened after a roll, the next log tries again
+        private FileStream? _file;
+        private StreamWriter? _fileWriter;
+        private ulong _estimatedSize;
         private bool _disposed;
+        // set by a failed roll, raised once the lock is released
+        private Exception? _rollError;
+
+        /// <summary>
+        /// Raised when the log file could not be rolled, such as another program having it open <br/>
+        /// The message being logged is already written, logging continues to the current file and the roll is tried again later <br/>
+        /// Runs on the thread that was logging or disposing, avoid logging back to this destination from here
+        /// </summary>
+        public event Action<FileDestination, Exception>? RollError;
 
         /// <summary>
         /// Constructs the file writer
@@ -41,81 +51,137 @@ namespace Lettuce.Log.File {
             }
 
             _rollingCount = rollingCount;
-            _rollingSize = rollingSizeKB * 1024;
-            _checkRollingSize = _rollingSize >> 1 >> 1; // divide by 4
+            _rollingSize = (ulong)rollingSizeKB * 1024;
+            _checkRollingSize = _rollingSize / 4;
 
-            InitFileStreams();
+            OpenFile();
         }
 
         /// <summary>
-        /// Logs a message to the underlying file
+        /// Logs a message to the underlying file, safe to call from multiple threads
         /// </summary>
         /// <param name="message">the message to log</param>
         /// <param name="level">the logging level of the message</param>
         public void LogMessage(string message, LogEventLevel level) {
-            if (_disposed)
-                throw new ObjectDisposedException("File destination has been disposed");
-            _fileWriter.WriteLine(message);
-            _fileWriter.Flush();
+            Exception? rollError;
+            lock (_lock) {
+                if (_disposed)
+                    throw new ObjectDisposedException("File destination has been disposed");
 
-            if (_rollingCount > 0) {
-                CheckFileRolling(message);
+                StreamWriter writer = _fileWriter ?? OpenFile();
+                writer.WriteLine(message);
+                writer.Flush();
+
+                if (_rollingCount > 0) {
+                    CheckFileRolling(message);
+                }
+                rollError = TakeRollError();
             }
+
+            ReportRollError(rollError);
         }
 
         /// <summary>
         /// Disposes of the underlying file streams, ensuring writes are fully flushed
         /// </summary>
         public void Dispose() {
-            if (_disposed) {
+            Exception? rollError;
+            lock (_lock) {
+                if (_disposed) {
+                    return;
+                }
+                _disposed = true;
+
+                try {
+                    _fileWriter?.Flush();
+                    _file?.Flush(true);
+                    if (_rollingCount > 0) {
+                        CheckFileRolling();
+                    }
+                }
+                finally {
+                    CloseFile();
+                }
+                rollError = TakeRollError();
+            }
+
+            ReportRollError(rollError);
+        }
+
+        private Exception? TakeRollError() {
+            Exception? error = _rollError;
+            _rollError = null;
+            return error;
+        }
+
+        private void ReportRollError(Exception? error) {
+            if (error == null) {
                 return;
             }
 
-            _fileWriter?.Flush();
-            _file?.Flush(true);
-            if (_file != null) {
-                CheckFileRolling();
+            try {
+                RollError?.Invoke(this, error);
             }
-            _fileWriter?.Dispose();
-            _file?.Dispose();
-            _disposed = true;
+            catch {
+                // a broken error handler should not break logging
+            }
         }
 
-        #if NET5_0_OR_GREATER
-        [MemberNotNull(nameof(_file))]
-        [MemberNotNull(nameof(_fileWriter))]
-        #endif
-        private void InitFileStreams() {
+        private StreamWriter OpenFile() {
             if (!Directory.Exists(_dirPath)) {
                 Directory.CreateDirectory(_dirPath);
             }
             _file = System.IO.File.Open(_filePath, FileMode.Append, FileAccess.Write, FileShare.Read);
             _fileWriter = new StreamWriter(_file, Encoding.UTF8);
+            return _fileWriter;
+        }
+
+        private void CloseFile() {
+            try {
+                _fileWriter?.Dispose();
+                _file?.Dispose();
+            }
+            finally {
+                _fileWriter = null;
+                _file = null;
+            }
         }
 
         private void CheckFileRolling(string message) {
-            _estimatedSize += (uint)Encoding.UTF8.GetByteCount(message) + (uint)Environment.NewLine.Length;
+            _estimatedSize += (ulong)Encoding.UTF8.GetByteCount(message) + (ulong)Environment.NewLine.Length;
             if (_estimatedSize < _checkRollingSize) {
                 return;
             }
 
-            _file.Flush(true);
+            _file?.Flush(true);
             CheckFileRolling();
             _estimatedSize = 0;
         }
 
         private void CheckFileRolling() {
-            if (_file.Length >= _rollingSize) {
+            if (_file != null && (ulong)_file.Length >= _rollingSize) {
                 RollFile();
             }
         }
 
         private void RollFile() {
-            _fileWriter.Dispose();
-            _file.Dispose();
+            CloseFile();
 
-            RollFileRecurse(_filePath, GetRollingFileName(this, 1), 1);
-            InitFileStreams();
+            // another program can have a log file open and block the move or the reopen
+            // the message is already written, so keep using the current file and roll at a later check
+            try {
+                RollFileRecurse(_filePath, GetRollingFileName(this, 1), 1);
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) {
+                _rollError = e;
+            }
+
+            try {
+                OpenFile();
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) {
+                _rollError ??= e;
+            }
         }
 
         private void RollFileRecurse(string fileA, string fileB, int currentCount) {
@@ -126,8 +192,13 @@ namespace Lettuce.Log.File {
             #if NET5_0_OR_GREATER
             System.IO.File.Move(fileA, fileB, true);
             #else
-            System.IO.File.Copy(fileA, fileB, true);
-            System.IO.File.Delete(fileA);
+            // no overwriting Move here, and Copy + Delete would leave a duplicate if the delete is blocked
+            if (System.IO.File.Exists(fileB)) {
+                System.IO.File.Replace(fileA, fileB, null);
+            }
+            else {
+                System.IO.File.Move(fileA, fileB);
+            }
             #endif
         }
 
@@ -152,7 +223,15 @@ namespace Lettuce.Log.File {
         /// <returns>the logger with the <see cref="FileDestination"/> added to it</returns>
         /// <seealso cref="FileDestination(string, uint, uint)"/>
         public static Logger AddFileDestination(this Logger logger, string absoluteFilePath, uint rollingCount = 0, uint rollingSizeKB = 1024) {
-            logger.AddDestination(new FileDestination(absoluteFilePath, rollingCount, rollingSizeKB));
+            FileDestination destination = new FileDestination(absoluteFilePath, rollingCount, rollingSizeKB);
+            try {
+                logger.AddDestination(destination);
+            }
+            catch {
+                // the logger did not take it (it may be disposed), so nothing else would close the file
+                destination.Dispose();
+                throw;
+            }
             return logger;
         }
     }
