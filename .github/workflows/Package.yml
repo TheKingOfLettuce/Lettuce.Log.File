@@ -5,35 +5,21 @@ on:
     types: [published]
 
 permissions:
-  packages: write
   contents: read
-  actions: read
 
 jobs:
-  create-package-artifact:
-    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Package-dotnet.yml@main
+  package:
+    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Package-dotnet.yml@v1.0.0
     with:
       dotnet-version: 10.0.x
-      configuration: Release
-      upload-artifact: true
-      artifact-name: Lettuce.Log.File${{ github.ref_name }}
-      bin-dir: Lettuce.Log.File
       project-path: Lettuce.Log.File/Lettuce.Log.File.csproj
-  deploy-package-github:
-    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Upload-Nuget-dotnet.yml@main
-    needs: create-package-artifact
-    with:
-      artifact-name: Lettuce.Log.File${{ github.ref_name }}
-      artifact-id: ${{ needs.create-package-artifact.outputs.artifact-id }}
-      nuget-source: https://nuget.pkg.github.com/TheKingOfLettuce/index.json
-    secrets:
-      nuget-api-key: ${{ secrets.GITHUB_TOKEN }}
-  deploy-package-nuget:
-    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Upload-Nuget-dotnet.yml@main
-    needs: create-package-artifact
-    with:
-      artifact-name: Lettuce.Log.File${{ github.ref_name }}
-      artifact-id: ${{ needs.create-package-artifact.outputs.artifact-id }}
-      nuget-source: https://nuget.org
-    secrets:
-      nuget-api-key: ${{ secrets.NUGET_PACKAGE_KEY }}
+  # Trusted Publishing: the nuget.org policy must point at this file
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # exchanged for a temporary NuGet API key
+    steps:
+    - uses: TheKingOfLettuce/LettuceGithubWorkflows/publish-dotnet@v1.0.0
+      with:
+        nuget-user: ${{ secrets.NUGET_USERNAME }}

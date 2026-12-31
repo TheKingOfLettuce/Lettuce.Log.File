@@ -1,22 +1,16 @@
-name: Build & Test
+name: Build
 
 on:
   push:
     branches: ["**"]
-  pull_request:
-    branches: [ "**" ]
+    paths:
+        - '**.cs'
+        - '**.csproj'
+        - '**.slnx'
 
 jobs:
   build:
-    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Build-dotnet.yml@main
-    with:
-      dotnet-version: 10.0.x
-      configuration: Release
-      project-path: Lettuce.Log.File/Lettuce.Log.File.csproj
-  test:
-    needs: build
-
-    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Test-dotnet.yml@main
+    uses: TheKingOfLettuce/LettuceGithubWorkflows/.github/workflows/Build-and-Test-dotnet.yml@v1.0.0
     with:
       dotnet-version: 10.0.x
       configuration: Release
